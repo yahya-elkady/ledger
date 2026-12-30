@@ -118,7 +118,7 @@
 <em>declined</em>: a decline is a recorded business outcome
 (<code>"status": "failed"</code> + <code>failure_code</code>), not an HTTP error.</p>
 <p><strong>Errors:</strong> <code>400 validation_error</code> (bad field — see
-<code>param</code>), <code>409 idempotency_conflict</code> (key reuse race),
+<code>param</code>), <code>409 idempotency_conflict</code> (a request with this key is still in progress — retry with the same key),
 <code>502 processor_error</code> (Stripe/Plaid unreachable — nothing was charged; retry with the
 same idempotency key).</p>
 <pre><code>curl -X POST http://localhost:8080/v1/charges \

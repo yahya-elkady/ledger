@@ -3,8 +3,11 @@ package middleware
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -17,10 +20,41 @@ import (
 // window a client might safely retry a create within.
 const idempotencyTTL = 24 * time.Hour
 
-// Idempotency provides replay-safe POST handling. The first request with a given
-// key executes normally and its response is cached; subsequent requests with the
-// same key replay that response without re-running the handler — so a retried
-// "create charge" never charges twice.
+// reservationTTL bounds how long a key stays reserved if the process dies before
+// finishing the request. It is longer than any normal processor call.
+const reservationTTL = 5 * time.Minute
+
+// pendingPrefix marks a reserved key whose request is still running. The rest of
+// the value is a token identifying the request that owns the reservation.
+const pendingPrefix = "pending:"
+
+// redisFinishTimeout bounds the write that ends a reservation. That write must
+// happen even if the client has disconnected, so it can't use the request's own
+// cancellation.
+const redisFinishTimeout = 3 * time.Second
+
+// saveScript stores the final response, unless another request now owns the key.
+var saveScript = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if not current or current == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+end
+return 0
+`)
+
+// releaseScript drops the reservation, only if the caller still owns it.
+var releaseScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+end
+return 0
+`)
+
+// Idempotency provides replay-safe POST handling. A request atomically reserves
+// its key before the handler runs, so simultaneous requests with the same key
+// can't both reach the payment processor. When it finishes, its response is
+// cached and later requests replay it. Requests that arrive while it is still
+// running get a 409 with Retry-After.
 type Idempotency struct {
 	redis *redis.Client
 }
@@ -66,8 +100,11 @@ func (m *Idempotency) Handler(next http.Handler) http.Handler {
 
 		cacheKey := idempotencyCacheKey(merchantID, idemKey)
 
-		// Replay a previously-captured response if present.
-		if cached, ok := m.lookup(r.Context(), cacheKey); ok {
+		// Reserve the key before doing any work: only one request can win.
+		reservation := pendingPrefix + rand.Text()
+		cached, state := m.reserve(r.Context(), cacheKey, reservation)
+		switch state {
+		case keyCompleted:
 			// Idempotency keys are client-chosen request identifiers, not secrets.
 			log.Ctx(r.Context()).Info().Str("merchant_id", merchantID).
 				Str("idempotency_key", idemKey).Int("status", cached.Status).
@@ -79,20 +116,32 @@ func (m *Idempotency) Handler(next http.Handler) http.Handler {
 			w.WriteHeader(cached.Status)
 			_, _ = w.Write(cached.Body)
 			return
+		case keyInProgress:
+			w.Header().Set("Retry-After", "1")
+			respond.Error(w, r, http.StatusConflict, respond.CodeIdempotencyConflict,
+				"a request with this idempotency key is still in progress; retry shortly")
+			return
 		}
 
-		// First time for this key: capture the response, then store and flush.
+		// This request owns the key. Unless a final response is saved below, give
+		// the key back so the client can retry (this also covers a panic).
+		saved := false
+		defer func() {
+			if !saved {
+				m.release(r.Context(), cacheKey, reservation)
+			}
+		}()
+
 		rec := &responseRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 
-		// Don't cache server errors — they're typically transient and the client
-		// should be able to retry rather than replay a 500.
-		if rec.status < http.StatusInternalServerError {
-			m.store(r.Context(), cacheKey, cachedResponse{
+		if isFinal(rec.status) {
+			m.save(r.Context(), cacheKey, reservation, cachedResponse{
 				Status:      rec.status,
 				Body:        rec.body.Bytes(),
 				ContentType: w.Header().Get("Content-Type"),
 			})
+			saved = true
 		}
 
 		w.WriteHeader(rec.status)
@@ -100,28 +149,75 @@ func (m *Idempotency) Handler(next http.Handler) http.Handler {
 	})
 }
 
-// lookup returns a cached response for the key, if any.
-func (m *Idempotency) lookup(ctx context.Context, key string) (cachedResponse, bool) {
-	raw, err := m.redis.Get(ctx, key).Bytes()
-	if err != nil {
-		return cachedResponse{}, false // miss or Redis down
-	}
-	var cr cachedResponse
-	if json.Unmarshal(raw, &cr) != nil {
-		return cachedResponse{}, false
-	}
-	return cr, true
+// isFinal reports whether a response should be replayed to later requests.
+// Server errors are typically transient, and a 409 describes a clash with
+// another request rather than the outcome of this one.
+func isFinal(status int) bool {
+	return status < http.StatusInternalServerError && status != http.StatusConflict
 }
 
-// store caches a response under the key with NX semantics, so the first writer
-// wins and a concurrent duplicate cannot clobber it. TTL is 24h.
-func (m *Idempotency) store(ctx context.Context, key string, cr cachedResponse) {
+// keyState is what reserve found for an idempotency key.
+type keyState int
+
+const (
+	keyReserved   keyState = iota // the caller should run the request
+	keyInProgress                 // another request holds the key
+	keyCompleted                  // a cached response is available
+)
+
+// reserve claims the key atomically (SET NX), or reports why it can't be claimed.
+//
+// If Redis is unavailable it lets the request run, as the rate limiter does.
+// Charges stay protected then by the idempotency key sent to the processor and
+// by the UNIQUE constraint on charges.idempotency_key.
+func (m *Idempotency) reserve(ctx context.Context, key, reservation string) (cachedResponse, keyState) {
+	// The key can be released between the SET and the GET, so try a few times.
+	for range 3 {
+		won, err := m.redis.SetNX(ctx, key, reservation, reservationTTL).Result()
+		if err != nil {
+			log.Ctx(ctx).Error().Err(err).Msg("idempotency store unavailable, failing open")
+			return cachedResponse{}, keyReserved
+		}
+		if won {
+			return cachedResponse{}, keyReserved
+		}
+
+		raw, err := m.redis.Get(ctx, key).Result()
+		if errors.Is(err, redis.Nil) {
+			continue
+		}
+		if err != nil || strings.HasPrefix(raw, pendingPrefix) {
+			return cachedResponse{}, keyInProgress
+		}
+		var cr cachedResponse
+		if err := json.Unmarshal([]byte(raw), &cr); err != nil {
+			log.Ctx(ctx).Error().Err(err).Msg("unreadable cached idempotent response")
+			return cachedResponse{}, keyInProgress
+		}
+		return cr, keyCompleted
+	}
+	return cachedResponse{}, keyInProgress
+}
+
+// save replaces the reservation with the final response for idempotencyTTL.
+func (m *Idempotency) save(ctx context.Context, key, reservation string, cr cachedResponse) {
 	raw, err := json.Marshal(cr)
 	if err != nil {
 		return
 	}
-	if err := m.redis.SetNX(ctx, key, raw, idempotencyTTL).Err(); err != nil {
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), redisFinishTimeout)
+	defer cancel()
+	if err := saveScript.Run(finishCtx, m.redis, []string{key}, reservation, raw, idempotencyTTL.Milliseconds()).Err(); err != nil {
 		log.Ctx(ctx).Warn().Err(err).Msg("failed to cache idempotent response")
+	}
+}
+
+// release gives the key back after a request that produced no final response.
+func (m *Idempotency) release(ctx context.Context, key, reservation string) {
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), redisFinishTimeout)
+	defer cancel()
+	if err := releaseScript.Run(finishCtx, m.redis, []string{key}, reservation).Err(); err != nil {
+		log.Ctx(ctx).Warn().Err(err).Msg("failed to release idempotency key")
 	}
 }
 

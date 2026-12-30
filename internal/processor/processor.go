@@ -34,6 +34,9 @@ type ChargeRequest struct {
 	Mode              string // test | live
 	ProcessorMethodID string // tokenized payment method at the processor
 	Description       string
+	// IdempotencyKey identifies this charge at the processor, so repeating the
+	// call can't take the money twice. At most 50 characters (Plaid's limit).
+	IdempotencyKey string
 }
 
 // ChargeResult is the processor's response to a charge.

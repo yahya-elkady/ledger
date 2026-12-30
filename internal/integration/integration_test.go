@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,6 +157,12 @@ func applyMigrations(ctx context.Context, pool *pgxpool.Pool) error {
 // own connection pool; the underlying Redis (and DB) are shared.
 func newServer(t *testing.T, liveRPM, testRPM, dashRPM int) *httptest.Server {
 	t.Helper()
+	return newServerWithProcessor(t, &processor.Fake{}, liveRPM, testRPM, dashRPM)
+}
+
+// newServerWithProcessor is newServer with a caller-supplied payment processor.
+func newServerWithProcessor(t *testing.T, proc processor.Processor, liveRPM, testRPM, dashRPM int) *httptest.Server {
+	t.Helper()
 	rdb := redis.NewClient(&redis.Options{Addr: redisAddr})
 	t.Cleanup(func() { _ = rdb.Close() })
 
@@ -180,7 +187,7 @@ func newServer(t *testing.T, liveRPM, testRPM, dashRPM int) *httptest.Server {
 		Payouts:       payouts,
 		Dashboard:     store.NewDashboardStore(dbPool),
 		Audit:         store.NewAuditStore(dbPool),
-		Processor:     &processor.Fake{},
+		Processor:     proc,
 		StripeWebhook: &webhook.Fake{},
 		JWT:           jwtMgr,
 		Hasher:        hasher,
@@ -399,6 +406,89 @@ func TestIdempotentChargeIsSingleRow(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("charge rows for idempotency key = %d, want 1", count)
+	}
+}
+
+// slowProcessor keeps each charge in flight long enough for requests to overlap.
+type slowProcessor struct{ *processor.Fake }
+
+func (p slowProcessor) CreateCharge(ctx context.Context, req processor.ChargeRequest) (processor.ChargeResult, error) {
+	time.Sleep(200 * time.Millisecond)
+	return p.Fake.CreateCharge(ctx, req)
+}
+
+// Simultaneous requests with one idempotency key must charge the customer once,
+// and a later retry must return that charge.
+func TestConcurrentIdempotentChargeIsChargedOnce(t *testing.T) {
+	const copies = 10
+	fake := &processor.Fake{}
+	srv := newServerWithProcessor(t, slowProcessor{fake}, 1000, 1000, 1000)
+	access, _ := registerMerchant(t, srv)
+	key := createAPIKey(t, srv, access, "test", []string{"write"})
+	idemKey := "race-" + key[len(key)-8:]
+
+	send := func() (int, string, error) {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/charges", bytes.NewReader([]byte(
+			`{"amount":2500,"currency":"USD","payment_method_id":"pm_tok","processor":"stripe"}`)))
+		if err != nil {
+			return 0, "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Idempotency-Key", idemKey)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			return 0, "", err
+		}
+		defer resp.Body.Close()
+		var body struct {
+			ID string `json:"id"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&body)
+		return resp.StatusCode, body.ID, err
+	}
+
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		statuses = map[int]int{}
+		chargeID string
+	)
+	for range copies {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			status, id, err := send()
+			if err != nil {
+				t.Errorf("request failed: %v", err)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			statuses[status]++
+			if status == http.StatusCreated {
+				chargeID = id
+			}
+		}()
+	}
+	wg.Wait()
+
+	if fake.ChargeCalls != 1 {
+		t.Errorf("processor charged %d times, want 1", fake.ChargeCalls)
+	}
+	if statuses[http.StatusCreated] != 1 || statuses[http.StatusConflict] != copies-1 {
+		t.Errorf("statuses = %v, want one 201 and %d 409s", statuses, copies-1)
+	}
+	if status, id, err := send(); err != nil || status != http.StatusCreated || id != chargeID {
+		t.Errorf("later retry = %d %q (%v), want 201 %q", status, id, err, chargeID)
+	}
+
+	var rows int
+	if err := dbPool.QueryRow(context.Background(),
+		"SELECT count(*) FROM charges WHERE idempotency_key = $1", idemKey).Scan(&rows); err != nil {
+		t.Fatalf("db count: %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("charge rows = %d, want 1", rows)
 	}
 }
 

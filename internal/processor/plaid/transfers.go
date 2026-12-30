@@ -23,7 +23,7 @@ const transferUserLegalName = "Account Holder"
 //
 // PCI-DSS: only Plaid tokens are handled; bank/routing numbers never reach here.
 func (c *Client) CreateCharge(ctx context.Context, req processor.ChargeRequest) (processor.ChargeResult, error) {
-	transfer, err := c.transfer(ctx, req.Mode, plaid.TRANSFERTYPE_DEBIT, req.ProcessorMethodID, req.Amount, req.Description)
+	transfer, err := c.transfer(ctx, req.Mode, plaid.TRANSFERTYPE_DEBIT, req.ProcessorMethodID, req.Amount, req.Description, req.IdempotencyKey)
 	if err != nil {
 		return processor.ChargeResult{}, err
 	}
@@ -42,7 +42,7 @@ func (c *Client) RefundCharge(_ context.Context, _, _ string, _ int64, _ string)
 
 // CreatePayout credits a merchant bank account via an ACH transfer.
 func (c *Client) CreatePayout(ctx context.Context, req processor.PayoutRequest) (processor.PayoutResult, error) {
-	transfer, err := c.transfer(ctx, req.Mode, plaid.TRANSFERTYPE_CREDIT, req.ProcessorAcctID, req.Amount, "payout")
+	transfer, err := c.transfer(ctx, req.Mode, plaid.TRANSFERTYPE_CREDIT, req.ProcessorAcctID, req.Amount, "payout", "")
 	if err != nil {
 		return processor.PayoutResult{}, err
 	}
@@ -54,7 +54,7 @@ func (c *Client) CreatePayout(ctx context.Context, req processor.PayoutRequest) 
 
 // transfer runs the authorize-then-create flow shared by debit and credit
 // transfers, with retry on transient failures.
-func (c *Client) transfer(ctx context.Context, mode string, kind plaid.TransferType, tokenID string, amount int64, description string) (plaid.Transfer, error) {
+func (c *Client) transfer(ctx context.Context, mode string, kind plaid.TransferType, tokenID string, amount int64, description, idempotencyKey string) (plaid.Transfer, error) {
 	api, err := c.forMode(mode)
 	if err != nil {
 		return plaid.Transfer{}, err
@@ -68,6 +68,11 @@ func (c *Client) transfer(ctx context.Context, mode string, kind plaid.TransferT
 	// Step 1 — authorize. Plaid decides whether to permit the transfer.
 	user := plaid.NewTransferAuthorizationUserInRequest(transferUserLegalName)
 	authReq := plaid.NewTransferAuthorizationCreateRequest(accessToken, accountID, kind, plaid.TRANSFERNETWORK_ACH, amountStr, *user)
+	// The same key returns the same authorization, and Plaid creates at most one
+	// transfer per authorization.
+	if idempotencyKey != "" {
+		authReq.SetIdempotencyKey(idempotencyKey)
+	}
 	authResp, err := processor.Retry(ctx, c.policy, func() (plaid.TransferAuthorizationCreateResponse, error) {
 		resp, httpResp, callErr := api.PlaidApi.TransferAuthorizationCreate(ctx).TransferAuthorizationCreateRequest(*authReq).Execute()
 		return resp, classify(httpResp, callErr)
