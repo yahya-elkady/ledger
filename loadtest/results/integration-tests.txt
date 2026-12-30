@@ -1,0 +1,16 @@
+=== RUN   TestRegisterAndLogin
+--- PASS: TestRegisterAndLogin (0.67s)
+=== RUN   TestAPIKeyGenerationAndUse
+--- PASS: TestAPIKeyGenerationAndUse (0.24s)
+=== RUN   TestChargeFlowPersists
+--- PASS: TestChargeFlowPersists (0.23s)
+=== RUN   TestIdempotentChargeIsSingleRow
+--- PASS: TestIdempotentChargeIsSingleRow (0.23s)
+=== RUN   TestConcurrentIdempotentChargeIsChargedOnce
+--- PASS: TestConcurrentIdempotentChargeIsChargedOnce (0.44s)
+=== RUN   TestRateLimitReturns429
+--- PASS: TestRateLimitReturns429 (0.23s)
+=== RUN   TestModeIsolationAcrossKeys
+--- PASS: TestModeIsolationAcrossKeys (0.24s)
+PASS
+ok  	github.com/yahya-elkady/ledger/internal/integration	5.227s

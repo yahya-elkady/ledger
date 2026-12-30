@@ -1,0 +1,75 @@
+# Load-test overlay for ../docker-compose.yml. Start it through run.ps1.
+# Paths are relative to the repo root (the first compose file's folder).
+services:
+  api:
+    environment:
+      RATE_LIMIT_TEST_RPM: "100000000" # raised for this test only
+      STRIPE_SECRET_KEY_TEST: sk_test_loadtest_mock
+      PLAID_CLIENT_ID: loadtest_mock
+      PLAID_SECRET_SANDBOX: loadtest_mock
+      SSL_CERT_FILE: /mock-ca/ca.pem # trust ONLY the mock's CA
+    volumes:
+      - mockca:/mock-ca:ro
+    depends_on:
+      mock:
+        condition: service_healthy
+    ports: !reset []
+
+  postgres:
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
+    ports: !reset []
+
+  redis:
+    ports: !reset []
+
+  # Workaround for a bug in ../docker-compose.yml: its script is a plain string,
+  # which Compose splits into words, so `sh -c` runs only the first piece. Same
+  # script, passed as one list item.
+  migrate:
+    command:
+      - |
+        PSQL="psql -h postgres -U payments_migrations -d payments -v ON_ERROR_STOP=1"
+        $$PSQL -c "CREATE TABLE IF NOT EXISTS schema_migrations (filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());"
+        for f in $$(ls /migrations/*.sql | sort); do
+          base=$$(basename "$$f")
+          if [ "$$($$PSQL -tAc "SELECT 1 FROM schema_migrations WHERE filename='$$base'")" = "1" ]; then
+            echo "skip $$base (already applied)"
+            continue
+          fi
+          echo "applying $$base"
+          $$PSQL -1 -f "$$f"
+          $$PSQL -c "INSERT INTO schema_migrations(filename) VALUES ('$$base')"
+        done
+        echo "migrations complete"
+
+  # Answers as Stripe and Plaid inside this network.
+  mock:
+    build: ./loadtest/mock
+    volumes:
+      - mockca:/mock-ca
+    networks:
+      default:
+        aliases: [api.stripe.com, sandbox.plaid.com, production.plaid.com]
+    healthcheck:
+      test: ["CMD", "/mock", "-healthcheck"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  k6:
+    image: grafana/k6:latest
+    profiles: [k6]
+    user: "0"
+    environment:
+      K6_NO_USAGE_REPORT: "true"
+    volumes:
+      - ./loadtest/k6:/scripts:ro
+      - ./loadtest/results:/results
+    command: ["run", "/scripts/ledger.js"]
+
+networks:
+  default:
+    internal: true # no route to the internet
+
+volumes:
+  mockca:

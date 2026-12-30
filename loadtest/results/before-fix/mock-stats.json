@@ -1,0 +1,1 @@
+{"extra_charges":16371,"keys_charged_more_than_once":1819,"max_charges_for_one_key":10,"processor_charges":139020,"requests_by_host_path":{"api.stripe.com/v1/payment_intents":139019,"sandbox.plaid.com/transfer/authorization/create":1,"sandbox.plaid.com/transfer/create":1},"unique_keys":122649}

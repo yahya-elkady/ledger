@@ -1,0 +1,5 @@
+Internet reachable from test network: no
+Stripe/Plaid names resolve to:
+172.18.0.4        api.stripe.com  api.stripe.com
+172.18.0.4        sandbox.plaid.com  sandbox.plaid.com
+172.18.0.4        production.plaid.com  production.plaid.com
