@@ -1,0 +1,77 @@
+== charges vs distinct idempotency keys (must match)
+ charges | distinct_keys | distinct_processor_ids 
+---------+---------------+------------------------
+  122649 |        122649 |                 122649
+(1 row)
+== keys with more than one row (must be empty)
+ idempotency_key | count 
+-----------------+-------
+(0 rows)
+== slowest statements by total time
+ calls  | mean_ms | total_ms |                                                     query                                                      
+--------+---------+----------+----------------------------------------------------------------------------------------------------------------
+   3438 | 142.928 |   491387 | -- name: ListCharges :many SELECT id, merchant_id, customer_id, payment_method_id, amount, currency, status, p
+ 122649 |   0.301 |    36900 | -- name: CreateCharge :one INSERT INTO charges ( merchant_id, customer_id, payment_method_id, amount, currency
+ 213139 |   0.053 |    11401 | -- name: GetCharge :one SELECT id, merchant_id, customer_id, payment_method_id, amount, currency, status, proc
+ 122651 |   0.089 |    10880 | -- name: CreateAuditLog :one INSERT INTO audit_logs (merchant_id, actor_type, actor_id, action, resource, reso
+ 122649 |   0.006 |      693 | -- name: ListActiveWebhookEndpoints :many SELECT id, url FROM webhook_endpoints WHERE merchant_id = $1 AND mod
+      1 | 174.843 |      175 | SELECT count(*) AS charges, count(DISTINCT idempotency_key) AS distinct_keys, count(DISTINCT processor_charge_
+      1 |  42.395 |       42 | CREATE DATABASE "payments"
+      1 |  24.363 |       24 | SELECT idempotency_key, count(*) FROM charges GROUP BY 1 HAVING count(*) > $1 LIMIT $2
+      1 |  18.092 |       18 | CREATE EXTENSION IF NOT EXISTS pg_stat_statements
+      1 |  13.998 |       14 | CREATE TABLE refresh_tokens ( id UUID PRIMARY KEY DEFAULT gen_random_uuid(), merchant_id UUID NOT NULL REFEREN
+      1 |  12.483 |       12 | CREATE TABLE api_keys ( id UUID PRIMARY KEY DEFAULT gen_random_uuid(), merchant_id UUID NOT NULL REFERENCES me
+      1 |  11.293 |       11 | CREATE TABLE payments ( id TEXT PRIMARY KEY, amount BIGINT NOT NULL CHECK (amount > 0), -- minor units, positi
+(12 rows)
+== list query plan
+                                                                                 QUERY PLAN                                                                                 
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=11454.34..11456.79 rows=21 width=275) (actual time=26.414..29.722 rows=21 loops=1)
+   Buffers: shared hit=6277
+   InitPlan 1 (returns $1)
+     ->  Limit  (cost=4950.10..4950.11 rows=1 width=24) (actual time=11.663..11.768 rows=1 loops=1)
+           Buffers: shared hit=3102
+           ->  Sort  (cost=4950.10..4950.11 rows=1 width=24) (actual time=11.663..11.767 rows=1 loops=1)
+                 Sort Key: (count(*)) DESC
+                 Sort Method: quicksort  Memory: 25kB
+                 Buffers: shared hit=3102
+                 ->  Finalize GroupAggregate  (cost=4949.84..4950.09 rows=1 width=24) (actual time=11.625..11.729 rows=1 loops=1)
+                       Group Key: charges_1.merchant_id
+                       Buffers: shared hit=3099
+                       ->  Gather Merge  (cost=4949.84..4950.07 rows=2 width=24) (actual time=11.622..11.727 rows=3 loops=1)
+                             Workers Planned: 2
+                             Workers Launched: 2
+                             Buffers: shared hit=3099
+                             ->  Sort  (cost=3949.81..3949.82 rows=1 width=24) (actual time=7.530..7.530 rows=1 loops=3)
+                                   Sort Key: charges_1.merchant_id
+                                   Sort Method: quicksort  Memory: 25kB
+                                   Buffers: shared hit=3099
+                                   Worker 0:  Sort Method: quicksort  Memory: 25kB
+                                   Worker 1:  Sort Method: quicksort  Memory: 25kB
+                                   ->  Partial HashAggregate  (cost=3949.79..3949.80 rows=1 width=24) (actual time=7.491..7.492 rows=1 loops=3)
+                                         Group Key: charges_1.merchant_id
+                                         Batches: 1  Memory Usage: 24kB
+                                         Buffers: shared hit=3085
+                                         Worker 0:  Batches: 1  Memory Usage: 24kB
+                                         Worker 1:  Batches: 1  Memory Usage: 24kB
+                                         ->  Parallel Seq Scan on charges charges_1  (cost=0.00..3661.53 rows=57653 width=16) (actual time=0.006..3.435 rows=40883 loops=3)
+                                               Buffers: shared hit=3085
+   ->  Gather Merge  (cost=6504.23..19957.54 rows=115306 width=275) (actual time=26.413..29.614 rows=21 loops=1)
+         Workers Planned: 2
+         Params Evaluated: $1
+         Workers Launched: 2
+         Buffers: shared hit=4913
+         ->  Sort  (cost=5504.21..5648.34 rows=57653 width=275) (actual time=11.548..11.549 rows=19 loops=3)
+               Sort Key: charges.created_at DESC, charges.id DESC
+               Sort Method: top-N heapsort  Memory: 36kB
+               Buffers: shared hit=3175
+               Worker 0:  Sort Method: top-N heapsort  Memory: 36kB
+               Worker 1:  Sort Method: top-N heapsort  Memory: 36kB
+               ->  Parallel Seq Scan on charges  (cost=0.00..3949.79 rows=57653 width=275) (actual time=0.009..7.296 rows=40883 loops=3)
+                     Filter: ((deleted_at IS NULL) AND (merchant_id = $1) AND (mode = 'test'::text))
+                     Buffers: shared hit=3085
+ Planning:
+   Buffers: shared hit=78
+ Planning Time: 0.517 ms
+ Execution Time: 29.915 ms
+(48 rows)

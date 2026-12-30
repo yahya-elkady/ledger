@@ -1,0 +1,61 @@
+== charges vs distinct idempotency keys (must match)
+ charges | distinct_keys | distinct_processor_ids 
+---------+---------------+------------------------
+  134420 |        134420 |                 134420
+(1 row)
+== keys with more than one row (must be empty)
+ idempotency_key | count 
+-----------------+-------
+(0 rows)
+== slowest statements by total time
+ calls  | mean_ms | total_ms |                                                     query                                                      
+--------+---------+----------+----------------------------------------------------------------------------------------------------------------
+   3613 | 136.595 |   493516 | -- name: ListCharges :many SELECT id, merchant_id, customer_id, payment_method_id, amount, currency, status, p
+ 134420 |   0.261 |    35124 | -- name: CreateCharge :one INSERT INTO charges ( merchant_id, customer_id, payment_method_id, amount, currency
+ 238825 |   0.046 |    10912 | -- name: GetCharge :one SELECT id, merchant_id, customer_id, payment_method_id, amount, currency, status, proc
+ 134422 |   0.078 |    10467 | -- name: CreateAuditLog :one INSERT INTO audit_logs (merchant_id, actor_type, actor_id, action, resource, reso
+ 134420 |   0.005 |      632 | -- name: ListActiveWebhookEndpoints :many SELECT id, url FROM webhook_endpoints WHERE merchant_id = $1 AND mod
+      1 | 182.804 |      183 | SELECT count(*) AS charges, count(DISTINCT idempotency_key) AS distinct_keys, count(DISTINCT processor_charge_
+      1 |  41.086 |       41 | CREATE INDEX idx_subscriptions_merchant_id ON subscriptions(merchant_id) WHERE deleted_at IS NULL
+      1 |  37.487 |       37 | CREATE DATABASE "payments"
+      1 |  25.980 |       26 | SELECT idempotency_key, count(*) FROM charges GROUP BY 1 HAVING count(*) > $1 LIMIT $2
+      1 |  19.417 |       19 | CREATE EXTENSION IF NOT EXISTS pg_stat_statements
+      1 |  15.364 |       15 | CREATE TABLE refresh_tokens ( id UUID PRIMARY KEY DEFAULT gen_random_uuid(), merchant_id UUID NOT NULL REFEREN
+      1 |  12.804 |       13 | CREATE TABLE api_keys ( id UUID PRIMARY KEY DEFAULT gen_random_uuid(), merchant_id UUID NOT NULL REFERENCES me
+(12 rows)
+== list query plan
+                                                                    QUERY PLAN                                                                     
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=12206.14..12208.56 rows=21 width=274) (actual time=38.824..42.635 rows=21 loops=1)
+   Buffers: shared hit=5965
+   InitPlan 1 (returns $0)
+     ->  Limit  (cost=4961.30..4961.31 rows=1 width=24) (actual time=18.332..18.333 rows=1 loops=1)
+           Buffers: shared hit=2976
+           ->  Sort  (cost=4961.30..4961.31 rows=1 width=24) (actual time=18.332..18.333 rows=1 loops=1)
+                 Sort Key: (count(*)) DESC
+                 Sort Method: quicksort  Memory: 25kB
+                 Buffers: shared hit=2976
+                 ->  HashAggregate  (cost=4961.28..4961.29 rows=1 width=24) (actual time=18.301..18.302 rows=1 loops=1)
+                       Group Key: charges_1.merchant_id
+                       Batches: 1  Memory Usage: 24kB
+                       Buffers: shared hit=2973
+                       ->  Seq Scan on charges charges_1  (cost=0.00..4298.52 rows=132552 width=16) (actual time=0.003..6.088 rows=134420 loops=1)
+                             Buffers: shared hit=2973
+   ->  Gather Merge  (cost=7244.84..16211.62 rows=77972 width=274) (actual time=38.823..42.631 rows=21 loops=1)
+         Workers Planned: 1
+         Params Evaluated: $0
+         Workers Launched: 1
+         Buffers: shared hit=5965
+         ->  Sort  (cost=6244.83..6439.76 rows=77972 width=274) (actual time=17.127..17.128 rows=16 loops=2)
+               Sort Key: charges.created_at DESC, charges.id DESC
+               Sort Method: top-N heapsort  Memory: 36kB
+               Buffers: shared hit=2989
+               Worker 0:  Sort Method: top-N heapsort  Memory: 36kB
+               ->  Parallel Seq Scan on charges  (cost=0.00..4142.58 rows=77972 width=274) (actual time=0.007..10.824 rows=67210 loops=2)
+                     Filter: ((deleted_at IS NULL) AND (merchant_id = $0) AND (mode = 'test'::text))
+                     Buffers: shared hit=2973
+ Planning:
+   Buffers: shared hit=78
+ Planning Time: 0.542 ms
+ Execution Time: 42.814 ms
+(32 rows)

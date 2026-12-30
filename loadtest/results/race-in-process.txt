@@ -1,0 +1,10 @@
+    race_test.go:125: sequential replay status: 201
+    race_test.go:147: 100 keys x 10 simultaneous copies
+    race_test.go:148: burst statuses: map[201:100 409:900]
+    race_test.go:149: later single retry statuses: map[201:100]
+    race_test.go:150: rows stored: 102 (expected 102)
+--- PASS: TestLoadtestRace (10.38s)
+PASS
+ok  	github.com/yahya-elkady/ledger/loadtest/race	10.638s
+mock stats:
+{"extra_charges":0,"keys_charged_more_than_once":0,"max_charges_for_one_key":1,"processor_charges":102,"requests_by_host_path":{"api.stripe.com/v1/payment_intents":101,"sandbox.plaid.com/transfer/authorization/create":1,"sandbox.plaid.com/transfer/create":1},"unique_keys":102}

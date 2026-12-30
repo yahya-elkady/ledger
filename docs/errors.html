@@ -79,7 +79,7 @@ this JSON shape:</p>
     <tr><td class="field-name">insufficient_scope</td><td>403</td><td>The key authenticated but lacks the route's minimum scope (<a href="authentication.html">scope table</a>).</td></tr>
     <tr><td class="field-name">not_found</td><td>404</td><td>No such resource <em>for your merchant and mode</em> — cross-mode and cross-merchant access also looks like 404.</td></tr>
     <tr><td class="field-name">method_not_allowed</td><td>405</td><td>The path exists but not for this HTTP method.</td></tr>
-    <tr><td class="field-name">idempotency_conflict</td><td>409</td><td>This idempotency key was already used for a different, still-in-flight or stored write. Also: <code>409 validation_error</code> on duplicate registration email.</td></tr>
+    <tr><td class="field-name">idempotency_conflict</td><td>409</td><td>A request with this idempotency key is still in progress (retry after the <code>Retry-After</code> delay), or the key already belongs to a stored write. Also: <code>409 validation_error</code> on duplicate registration email.</td></tr>
     <tr><td class="field-name">rate_limit_exceeded</td><td>429</td><td>Too many requests. Body includes <code>retry_after</code> (seconds); also sent as a <code>Retry-After</code> header.</td></tr>
     <tr><td class="field-name">internal_error</td><td>500</td><td>Unexpected server-side failure. Safe to retry with the same idempotency key; report the <code>request_id</code>.</td></tr>
     <tr><td class="field-name">processor_error</td><td>502</td><td>Stripe/Plaid was unreachable or errored after retries. The write did not happen — retry later with the same idempotency key. Note: a <em>card decline is not</em> a processor_error; it returns <code>201</code> with a <code>failed</code> charge.</td></tr>
@@ -96,7 +96,10 @@ requires an <code>Idempotency-Key</code> header. Auth endpoints
   <li>The first request executes; its response is cached for <strong>24 hours</strong>.</li>
   <li>Any retry with the same key (same merchant) replays the cached status + body verbatim and
     adds the header <code>Idempotency-Replayed: true</code>.</li>
-  <li>Server errors (5xx) are <em>not</em> cached — you can retry those for a fresh attempt.</li>
+  <li>A duplicate sent while the first request is still running gets
+    <code>409 idempotency_conflict</code> with a <code>Retry-After</code> header. Retry with the
+    same key to get the original response.</li>
+  <li>Server errors (5xx) and 409s are <em>not</em> cached — you can retry those for a fresh attempt.</li>
   <li>A database uniqueness backstop on charges/payouts returns
     <code>409 idempotency_conflict</code> if a duplicate ever races past the cache.</li>
 </ul>

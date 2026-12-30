@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -63,6 +65,7 @@ func (h *Handlers) CreateCharge(w http.ResponseWriter, r *http.Request) {
 		Mode:              mode,
 		ProcessorMethodID: req.PaymentMethodID,
 		Description:       req.Description,
+		IdempotencyKey:    processorChargeKey(merchantID, mode, r.Header.Get("Idempotency-Key")),
 	})
 	if err != nil {
 		log.Ctx(r.Context()).Error().Err(err).Str("processor", req.Processor).
@@ -206,6 +209,18 @@ func (h *Handlers) RefundCharge(w http.ResponseWriter, r *http.Request) {
 	h.auditMutation(r, "charge.refunded", "charges", updated.ID)
 	h.emitEvent(r.Context(), merchantID, mode, "charge.refunded", updated)
 	respond.JSON(w, r, http.StatusOK, updated)
+}
+
+// processorChargeKey derives the idempotency key sent to the processor. All
+// merchants share one processor account, so the merchant and mode are part of it:
+// two merchants picking the same key must not share a charge. It is hashed to fit
+// Plaid's 50-character limit.
+func processorChargeKey(merchantID, mode, idemKey string) string {
+	if idemKey == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("charge:" + merchantID + ":" + mode + ":" + idemKey))
+	return hex.EncodeToString(sum[:])[:48]
 }
 
 // parseChargeFilter builds a ChargeFilter from the request query params.

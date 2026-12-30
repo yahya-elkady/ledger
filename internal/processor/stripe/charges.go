@@ -30,6 +30,11 @@ func (c *Client) CreateCharge(ctx context.Context, req processor.ChargeRequest) 
 		params.Description = ptrString(req.Description)
 	}
 	params.Context = ctx
+	// Without an explicit key the SDK makes up a new one per call, so our own
+	// retries (and the client's) could charge the card again.
+	if req.IdempotencyKey != "" {
+		params.SetIdempotencyKey(req.IdempotencyKey)
+	}
 
 	pi, err := processor.Retry(ctx, c.policy, func() (*stripe.PaymentIntent, error) {
 		pi, callErr := api.PaymentIntents.New(params)

@@ -1,0 +1,3 @@
+CPU: AMD Ryzen 5 5600X 6-Core Processor (6 cores / 12 threads)
+RAM: 15.9 GB (1.6 GB free at start)
+OS: Microsoft Windows 11 Home 10.0.26300

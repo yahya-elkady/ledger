@@ -1,0 +1,1 @@
+Docker 29.10.2, 12 CPUs, 8280350720 bytes RAM, Docker Desktop
